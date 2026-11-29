@@ -1,0 +1,8 @@
+node_modules/
+coverage/
+private-documents/
+.env
+.env.*
+!.env.example
+*.log
+npm-debug.log*
