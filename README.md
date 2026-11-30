@@ -85,6 +85,17 @@ All API routes are under `/api`. The frontend calls these relative paths and, du
 
 The full route definitions and validation rules are in `src/routes/`.
 
+## Where to start when changing the API
+
+- `src/server.js` starts Express, configures shared middleware, and mounts the API routes.
+- `src/routes/` handles each API area. Start with `auth.js` for accounts, `doctor.js` for doctor profile and service management, or `admin.js` for admin actions.
+- `src/middleware.js` contains shared request validation and error handling.
+- `src/services/` holds reusable business logic. For example, `booking.js` handles appointment booking and `staff.js` handles doctor listings and profile data.
+- `src/db.js` creates the database and applies startup migrations; `db/schema.sql` describes the tables.
+- `tests/` contains API tests. For example, booking behavior is tested in `booking.test.js`.
+
+Most API changes follow this path: a route validates a request, calls shared business logic or a database query, and returns JSON. Add or update a test for the behavior before relying on it.
+
 ## Tests
 
 Run the backend tests with:

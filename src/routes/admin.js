@@ -250,14 +250,28 @@ module.exports = function adminRoutes({ pool, auth, clock }) {
     const { date, status, staff_id, page } = req.valid.query;
     const where = [];
     const params = [];
-    if (date) { where.push('a.appointment_date = ?'); params.push(date); }
-    if (status) { where.push('a.status = ?'); params.push(status); }
-    if (staff_id) { where.push('a.staff_id = ?'); params.push(staff_id); }
+    if (date) {
+      where.push('a.appointment_date = ?');
+      params.push(date);
+    }
+    if (status) {
+      where.push('a.status = ?');
+      params.push(status);
+    }
+    if (staff_id) {
+      where.push('a.staff_id = ?');
+      params.push(staff_id);
+    }
+
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM appointments a ${whereSql}`, params);
+    const countSql = `SELECT COUNT(*) AS total FROM appointments a ${whereSql}`;
+    const [[{ total }]] = await pool.query(countSql, params);
     const offset = (page - 1) * APPOINTMENTS_PAGE_SIZE;
+    const dateOrder = date ? 'ASC' : 'DESC';
     const [rows] = await pool.query(
-      `${APPOINTMENT_SELECT} ${whereSql} ORDER BY a.appointment_date ${date ? 'ASC' : 'DESC'}, a.serial_number ASC LIMIT ? OFFSET ?`,
+      `${APPOINTMENT_SELECT} ${whereSql}
+       ORDER BY a.appointment_date ${dateOrder}, a.serial_number ASC
+       LIMIT ? OFFSET ?`,
       [...params, APPOINTMENTS_PAGE_SIZE, offset],
     );
     res.json({ appointments: rows, total, page, pageSize: APPOINTMENTS_PAGE_SIZE });
@@ -274,12 +288,37 @@ module.exports = function adminRoutes({ pool, auth, clock }) {
   // ---- Dashboard ----
   r.get('/stats', async (req, res) => {
     const now = clock();
-    const [[today]] = await pool.query("SELECT COUNT(*) AS n FROM appointments WHERE appointment_date = ? AND status <> 'cancelled'", [now.date]);
-    const [[upcoming]] = await pool.query("SELECT COUNT(*) AS n FROM appointments WHERE status = 'booked' AND appointment_date >= ?", [now.date]);
-    const [[totals]] = await pool.query("SELECT COALESCE(SUM(status = 'completed'), 0) AS completed, COALESCE(SUM(status = 'cancelled'), 0) AS cancelled, COALESCE(SUM(CASE WHEN status = 'completed' THEN price END), 0) AS revenue FROM appointments");
-    const [[commission]] = await pool.query("SELECT COALESCE(SUM(CASE WHEN status = 'booked' THEN platform_fee END), 0) AS pending, COALESCE(SUM(CASE WHEN status = 'completed' THEN platform_fee END), 0) AS earned FROM appointments");
+    const [[today]] = await pool.query(
+      "SELECT COUNT(*) AS n FROM appointments WHERE appointment_date = ? AND status <> 'cancelled'",
+      [now.date],
+    );
+    const [[upcoming]] = await pool.query(
+      "SELECT COUNT(*) AS n FROM appointments WHERE status = 'booked' AND appointment_date >= ?",
+      [now.date],
+    );
+    const [[totals]] = await pool.query(`
+      SELECT
+        COALESCE(SUM(status = 'completed'), 0) AS completed,
+        COALESCE(SUM(status = 'cancelled'), 0) AS cancelled,
+        COALESCE(SUM(CASE WHEN status = 'completed' THEN price END), 0) AS revenue
+      FROM appointments
+    `);
+    const [[commission]] = await pool.query(`
+      SELECT
+        COALESCE(SUM(CASE WHEN status = 'booked' THEN platform_fee END), 0) AS pending,
+        COALESCE(SUM(CASE WHEN status = 'completed' THEN platform_fee END), 0) AS earned
+      FROM appointments
+    `);
     const [[customers]] = await pool.query("SELECT COUNT(*) AS n FROM users WHERE role = 'customer'");
-    const [byService] = await pool.query("SELECT s.name, COUNT(*) AS count FROM appointments a JOIN services s ON s.id = a.service_id WHERE a.status <> 'cancelled' GROUP BY s.id, s.name ORDER BY count DESC LIMIT 5");
+    const [byService] = await pool.query(`
+      SELECT s.name, COUNT(*) AS count
+      FROM appointments a
+      JOIN services s ON s.id = a.service_id
+      WHERE a.status <> 'cancelled'
+      GROUP BY s.id, s.name
+      ORDER BY count DESC
+      LIMIT 5
+    `);
     res.json({
       today: today.n,
       upcoming: upcoming.n,
@@ -289,7 +328,10 @@ module.exports = function adminRoutes({ pool, auth, clock }) {
       pendingCommission: Number(commission.pending),
       earnedCommission: Number(commission.earned),
       customers: customers.n,
-      byService: byService.map((x) => ({ name: x.name, count: Number(x.count) })),
+      byService: byService.map((service) => ({
+        name: service.name,
+        count: Number(service.count),
+      })),
     });
   });
 

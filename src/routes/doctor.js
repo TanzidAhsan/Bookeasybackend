@@ -227,20 +227,30 @@ module.exports = function doctorRoutes({ pool, auth, clock }) {
     const { page } = req.valid.query;
     const now = clock();
     const [[{ total }]] = await pool.query(
-      "SELECT COUNT(*) AS total FROM appointments WHERE staff_id = ? AND status IN ('booked', 'completed')",
+      `SELECT COUNT(*) AS total
+       FROM appointments
+       WHERE staff_id = ? AND status IN ('booked', 'completed')`,
       [staffId],
     );
     const [[{ upcoming }]] = await pool.query(
-      "SELECT COUNT(*) AS upcoming FROM appointments WHERE staff_id = ? AND status = 'booked' AND appointment_date >= ?",
+      `SELECT COUNT(*) AS upcoming
+       FROM appointments
+       WHERE staff_id = ? AND status = 'booked' AND appointment_date >= ?`,
       [staffId, now.date],
     );
     const [[{ earnedCommission }]] = await pool.query(
-      "SELECT COALESCE(SUM(platform_fee), 0) AS earnedCommission FROM appointments WHERE staff_id = ? AND status = 'completed'",
+      `SELECT COALESCE(SUM(platform_fee), 0) AS earnedCommission
+       FROM appointments
+       WHERE staff_id = ? AND status = 'completed'`,
       [staffId],
     );
     const offset = (page - 1) * PAGE_SIZE;
     const [appointments] = await pool.query(
-      `${APPOINTMENT_SELECT} WHERE a.staff_id = ? AND a.status IN ('booked', 'completed') ORDER BY CASE WHEN a.status = 'booked' THEN 0 ELSE 1 END, a.appointment_date ASC, a.serial_number ASC LIMIT ? OFFSET ?`,
+      `${APPOINTMENT_SELECT}
+       WHERE a.staff_id = ? AND a.status IN ('booked', 'completed')
+       ORDER BY CASE WHEN a.status = 'booked' THEN 0 ELSE 1 END,
+                a.appointment_date ASC, a.serial_number ASC
+       LIMIT ? OFFSET ?`,
       [staffId, PAGE_SIZE, offset],
     );
     res.json({

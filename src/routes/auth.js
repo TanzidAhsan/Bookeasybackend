@@ -13,6 +13,16 @@ const { SPECIALTIES } = require('../services/specialties');
 const TERMS_VERSION = 'doctor-v2';
 const DOCUMENT_DIR = path.join(__dirname, '../../private-documents');
 const DOCUMENT_FIELDS = ['license', 'degree', 'government_id'];
+const DOCUMENT_TYPES = {
+  'application/pdf': { extension: '.pdf', signature: Buffer.from('%PDF-') },
+  'image/jpeg': { extension: '.jpg', signature: Buffer.from([0xff, 0xd8, 0xff]) },
+  'image/png': { extension: '.png', signature: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
+};
+const DOCTOR_ACCESS_MESSAGES = {
+  held: 'Your doctor portal access is currently on hold. Contact the site administrator.',
+  rejected: 'Your doctor application was not approved. Contact the site administrator.',
+  removed: 'Your doctor portal access has been removed. Contact the site administrator.',
+};
 
 fs.mkdirSync(DOCUMENT_DIR, { recursive: true });
 
@@ -20,28 +30,39 @@ const documentUpload = multer({
   storage: multer.diskStorage({
     destination: DOCUMENT_DIR,
     filename: (req, file, done) => {
-      const extension = { 'application/pdf': '.pdf', 'image/jpeg': '.jpg', 'image/png': '.png' }[file.mimetype];
+      const { extension } = DOCUMENT_TYPES[file.mimetype];
       done(null, `${crypto.randomUUID()}${extension}`);
     },
   }),
   limits: { fileSize: 5 * 1024 * 1024, files: DOCUMENT_FIELDS.length, fields: 12, parts: 16 },
   fileFilter: (req, file, done) => {
-    if (!DOCUMENT_FIELDS.includes(file.fieldname)) return done(new HttpError(400, 'Unexpected document field'));
-    if (!['application/pdf', 'image/jpeg', 'image/png'].includes(file.mimetype)) {
-      return done(new HttpError(400, 'Documents must be PDF, JPEG, or PNG files'));
+    if (!DOCUMENT_FIELDS.includes(file.fieldname)) {
+      done(new HttpError(400, 'Unexpected document field'));
+      return;
     }
-    return done(null, true);
+    if (!DOCUMENT_TYPES[file.mimetype]) {
+      done(new HttpError(400, 'Documents must be PDF, JPEG, or PNG files'));
+      return;
+    }
+    done(null, true);
   },
 });
 
-const email = z.string().trim().email('Enter a valid email address').transform((s) => s.toLowerCase());
+const email = z
+  .string()
+  .trim()
+  .email('Enter a valid email address')
+  .transform((value) => value.toLowerCase());
+
 const registerSchema = z.object({
   name: z.string().trim().min(1, 'Enter your name').max(100),
   email,
   phone: z.string().trim().regex(/^[+\d][\d\s-]{6,19}$/, 'Enter a valid phone number').optional().or(z.literal('')),
   password: z.string().min(8, 'Use at least 8 characters').max(100),
 });
+
 const loginSchema = z.object({ email, password: z.string().min(1, 'Enter your password') });
+
 const doctorApplicationSchema = z.object({
   name: z.string().trim().min(1, 'Enter your full name').max(100),
   email,
@@ -57,18 +78,118 @@ const doctorApplicationSchema = z.object({
 });
 
 function hasExpectedSignature(file) {
-  const buffer = fs.readFileSync(file.path);
-  if (file.mimetype === 'application/pdf') return buffer.subarray(0, 5).toString() === '%PDF-';
-  if (file.mimetype === 'image/jpeg') return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
-  if (file.mimetype === 'image/png') return buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  return false;
+  const documentType = DOCUMENT_TYPES[file.mimetype];
+  if (!documentType) return false;
+
+  // The MIME type comes from the upload request, so check the file contents too.
+  const contents = fs.readFileSync(file.path);
+  return contents.subarray(0, documentType.signature.length).equals(documentType.signature);
 }
 
 function removeUploadedFiles(files) {
   for (const file of Object.values(files || {}).flat()) {
-    try { fs.unlinkSync(file.path); } catch (error) {
-      if (error.code !== 'ENOENT') console.error('Unable to remove rejected doctor document:', error.message);
+    try {
+      fs.unlinkSync(file.path);
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      console.error('Unable to remove rejected doctor document:', error.message);
     }
+  }
+}
+
+function parseDoctorApplication(body) {
+  const result = doctorApplicationSchema.safeParse(body);
+  if (!result.success) {
+    throw new HttpError(400, result.error.issues[0].message);
+  }
+  return result.data;
+}
+
+function validateDoctorDocuments(files) {
+  const missingDocuments = DOCUMENT_FIELDS.filter((field) => !files[field]?.length);
+  if (missingDocuments.length) {
+    throw new HttpError(400, `Upload all required documents: ${missingDocuments.join(', ')}`);
+  }
+
+  const allDocuments = Object.values(files).flat();
+  for (const file of allDocuments) {
+    if (!hasExpectedSignature(file)) {
+      throw new HttpError(400, 'A document file does not match its PDF/JPEG/PNG type');
+    }
+  }
+}
+
+function validateAcceptedCommission(acceptedCommission, currentCommission) {
+  if (Number(acceptedCommission.toFixed(2)) !== currentCommission) {
+    throw new HttpError(409, 'The site commission changed. Review the current terms and submit again');
+  }
+}
+
+function publicUser(user) {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    phone: user.phone,
+    role: user.role,
+  };
+}
+
+async function saveDoctorApplication(pool, application, files, commission) {
+  const connection = await pool.getConnection();
+
+  try {
+    // Keep the user, doctor profile, and uploaded documents in one transaction.
+    await connection.beginTransaction();
+
+    const [existingUsers] = await connection.query(
+      'SELECT 1 FROM users WHERE email = ? FOR UPDATE',
+      [application.email],
+    );
+    if (existingUsers.length) {
+      throw new HttpError(409, 'That email is already registered');
+    }
+
+    const passwordHash = await bcrypt.hash(application.password, 10);
+    const [user] = await connection.query(
+      "INSERT INTO users (name, email, phone, password_hash, role) VALUES (?, ?, ?, ?, 'doctor')",
+      [application.name, application.email, application.phone, passwordHash],
+    );
+    const [staff] = await connection.query(
+      'INSERT INTO staff (name, title, bio, qualifications, experience_years, active) VALUES (?, ?, ?, ?, ?, 0)',
+      [
+        application.name,
+        application.title,
+        application.bio,
+        application.qualifications,
+        application.experience_years,
+      ],
+    );
+    await connection.query(
+      "INSERT INTO doctor_accounts (staff_id, user_id, status, accepted_terms_version, accepted_commission, terms_accepted_at) VALUES (?, ?, 'pending', ?, ?, CURRENT_TIMESTAMP)",
+      [staff.insertId, user.insertId, TERMS_VERSION, commission],
+    );
+
+    for (const field of DOCUMENT_FIELDS) {
+      const file = files[field][0];
+      await connection.query(
+        'INSERT INTO doctor_documents (staff_id, document_type, stored_name, original_name, mime_type) VALUES (?, ?, ?, ?, ?)',
+        [
+          staff.insertId,
+          field,
+          file.filename,
+          path.basename(file.originalname).slice(0, 255),
+          file.mimetype,
+        ],
+      );
+    }
+
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
   }
 }
 
@@ -81,102 +202,91 @@ module.exports = function authRoutes({ pool, auth }) {
     legacyHeaders: false,
     message: { error: 'Too many attempts. Try again in a few minutes' },
   });
-  const publicUser = (u) => ({ id: u.id, name: u.name, email: u.email, phone: u.phone, role: u.role });
 
-  r.post('/register', limiter, validate(registerSchema), async (req, res) => {
-    const { name, email: mail, phone, password } = req.valid.body;
-    const [exists] = await pool.query('SELECT 1 FROM users WHERE email = ?', [mail]);
-    if (exists.length) throw new HttpError(409, 'That email is already registered');
-    const hash = await bcrypt.hash(password, 10);
-    const [result] = await pool.query('INSERT INTO users (name, email, phone, password_hash) VALUES (?, ?, ?, ?)', [name, mail, phone || null, hash]);
-    const user = publicUser({ id: result.insertId, name, email: mail, phone: phone || null, role: 'customer' });
+  async function registerCustomer(req, res) {
+    const {
+      name,
+      email: emailAddress,
+      phone,
+      password,
+    } = req.valid.body;
+    const [existingUsers] = await pool.query('SELECT 1 FROM users WHERE email = ?', [emailAddress]);
+    if (existingUsers.length) throw new HttpError(409, 'That email is already registered');
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    const [result] = await pool.query(
+      'INSERT INTO users (name, email, phone, password_hash) VALUES (?, ?, ?, ?)',
+      [name, emailAddress, phone || null, passwordHash],
+    );
+    const user = publicUser({
+      id: result.insertId,
+      name,
+      email: emailAddress,
+      phone: phone || null,
+      role: 'customer',
+    });
     res.status(201).json({ user, token: auth.sign(user) });
-  });
+  }
 
-  r.post('/register-doctor', limiter, documentUpload.fields(DOCUMENT_FIELDS.map((name) => ({ name, maxCount: 1 }))), async (req, res) => {
-    const uploaded = req.files || {};
+  async function submitDoctorApplication(req, res) {
+    const uploadedFiles = req.files || {};
+
     try {
-      const parsed = doctorApplicationSchema.safeParse(req.body);
-      if (!parsed.success) {
-        const first = parsed.error.issues[0];
-        throw new HttpError(400, first.message);
-      }
-      const application = parsed.data;
-      const missing = DOCUMENT_FIELDS.filter((field) => !uploaded[field]?.length);
-      if (missing.length) throw new HttpError(400, `Upload all required documents: ${missing.join(', ')}`);
-      for (const file of Object.values(uploaded).flat()) {
-        if (!hasExpectedSignature(file)) throw new HttpError(400, 'A document file does not match its PDF/JPEG/PNG type');
-      }
-      const currentCommission = await getCommissionPerCompleted(pool);
-      if (Number(application.accepted_commission.toFixed(2)) !== currentCommission) {
-        throw new HttpError(409, 'The site commission changed. Review the current terms and submit again');
-      }
+      const application = parseDoctorApplication(req.body);
+      validateDoctorDocuments(uploadedFiles);
 
-      const conn = await pool.getConnection();
-      try {
-        await conn.beginTransaction();
-        const [exists] = await conn.query('SELECT 1 FROM users WHERE email = ? FOR UPDATE', [application.email]);
-        if (exists.length) throw new HttpError(409, 'That email is already registered');
-        const passwordHash = await bcrypt.hash(application.password, 10);
-        const [user] = await conn.query(
-          "INSERT INTO users (name, email, phone, password_hash, role) VALUES (?, ?, ?, ?, 'doctor')",
-          [application.name, application.email, application.phone, passwordHash],
-        );
-        const [staff] = await conn.query(
-          'INSERT INTO staff (name, title, bio, qualifications, experience_years, active) VALUES (?, ?, ?, ?, ?, 0)',
-          [application.name, application.title, application.bio, application.qualifications, application.experience_years],
-        );
-        await conn.query(
-          "INSERT INTO doctor_accounts (staff_id, user_id, status, accepted_terms_version, accepted_commission, terms_accepted_at) VALUES (?, ?, 'pending', ?, ?, CURRENT_TIMESTAMP)",
-          [staff.insertId, user.insertId, TERMS_VERSION, currentCommission],
-        );
-        for (const field of DOCUMENT_FIELDS) {
-          const [file] = uploaded[field];
-          await conn.query(
-            'INSERT INTO doctor_documents (staff_id, document_type, stored_name, original_name, mime_type) VALUES (?, ?, ?, ?, ?)',
-            [staff.insertId, field, file.filename, path.basename(file.originalname).slice(0, 255), file.mimetype],
-          );
-        }
-        await conn.commit();
-        res.status(201).json({ message: 'Your application was submitted. You can log in now to set up your profile while it awaits admin approval.' });
-      } catch (error) {
-        await conn.rollback();
-        throw error;
-      } finally {
-        conn.release();
-      }
+      const currentCommission = await getCommissionPerCompleted(pool);
+      validateAcceptedCommission(application.accepted_commission, currentCommission);
+      await saveDoctorApplication(pool, application, uploadedFiles, currentCommission);
+
+      res.status(201).json({
+        message: 'Your application was submitted. You can log in now to set up your profile while it awaits admin approval.',
+      });
     } catch (error) {
-      removeUploadedFiles(uploaded);
+      removeUploadedFiles(uploadedFiles);
       throw error;
     }
-  });
+  }
 
-  r.post('/login', limiter, validate(loginSchema), async (req, res) => {
-    const { email: mail, password } = req.valid.body;
-    const [[row]] = await pool.query('SELECT * FROM users WHERE email = ?', [mail]);
-    if (!row || !(await bcrypt.compare(password, row.password_hash))) throw new HttpError(401, 'Wrong email or password');
-    if (row.role === 'doctor') {
-      const [[account]] = await pool.query('SELECT status FROM doctor_accounts WHERE user_id = ?', [row.id]);
-      if (!account || ['held', 'rejected', 'removed'].includes(account.status)) {
-        const statusMessage = account?.status === 'held'
-          ? 'Your doctor portal access is currently on hold. Contact the site administrator.'
-          : account?.status === 'rejected'
-            ? 'Your doctor application was not approved. Contact the site administrator.'
-            : account?.status === 'removed'
-              ? 'Your doctor portal access has been removed. Contact the site administrator.'
-            : 'Your doctor portal access is unavailable. Contact the site administrator.';
-        throw new HttpError(403, statusMessage);
+  async function login(req, res) {
+    const { email: emailAddress, password } = req.valid.body;
+    const [[userRow]] = await pool.query('SELECT * FROM users WHERE email = ?', [emailAddress]);
+
+    if (!userRow || !(await bcrypt.compare(password, userRow.password_hash))) {
+      throw new HttpError(401, 'Wrong email or password');
+    }
+
+    if (userRow.role === 'doctor') {
+      const [[doctorAccount]] = await pool.query(
+        'SELECT status FROM doctor_accounts WHERE user_id = ?',
+        [userRow.id],
+      );
+      if (!doctorAccount || DOCTOR_ACCESS_MESSAGES[doctorAccount.status]) {
+        const message = DOCTOR_ACCESS_MESSAGES[doctorAccount?.status]
+          || 'Your doctor portal access is unavailable. Contact the site administrator.';
+        throw new HttpError(403, message);
       }
     }
-    const user = publicUser(row);
-    res.json({ user, token: auth.sign(user) });
-  });
 
-  r.get('/me', auth.requireAuth, async (req, res) => {
-    const [[row]] = await pool.query('SELECT * FROM users WHERE id = ?', [req.user.id]);
-    if (!row) throw new HttpError(401, 'Account no longer exists');
-    res.json({ user: publicUser(row) });
-  });
+    const user = publicUser(userRow);
+    res.json({ user, token: auth.sign(user) });
+  }
+
+  async function getCurrentUser(req, res) {
+    const [[userRow]] = await pool.query('SELECT * FROM users WHERE id = ?', [req.user.id]);
+    if (!userRow) throw new HttpError(401, 'Account no longer exists');
+    res.json({ user: publicUser(userRow) });
+  }
+
+  r.post('/register', limiter, validate(registerSchema), registerCustomer);
+  r.post(
+    '/register-doctor',
+    limiter,
+    documentUpload.fields(DOCUMENT_FIELDS.map((name) => ({ name, maxCount: 1 }))),
+    submitDoctorApplication,
+  );
+  r.post('/login', limiter, validate(loginSchema), login);
+  r.get('/me', auth.requireAuth, getCurrentUser);
 
   return r;
 };

@@ -16,6 +16,7 @@ async function initDatabase(cfg) {
   try {
     await conn.query(`CREATE DATABASE IF NOT EXISTS \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
     await conn.query(`USE \`${database}\``);
+    // Detect older schemas before applying table updates and legacy migrations.
     const [[{ chamberServicesTableCount }]] = await conn.query(
       "SELECT COUNT(*) AS chamberServicesTableCount FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'chamber_services'",
       [database],
@@ -23,6 +24,8 @@ async function initDatabase(cfg) {
     const migrateChamberServices = Number(chamberServicesTableCount) === 0;
     await conn.query(fs.readFileSync(path.join(__dirname, '../db/schema.sql'), 'utf8'));
     await conn.query("ALTER TABLE users MODIFY COLUMN role ENUM('customer','admin','doctor') NOT NULL DEFAULT 'customer'");
+
+    // Add doctor ownership to services and link owned services to doctor profiles.
     const [serviceColumns] = await conn.query(
       "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'services'",
       [database],
@@ -42,6 +45,7 @@ async function initDatabase(cfg) {
         'ALTER TABLE services ADD CONSTRAINT fk_services_owner_staff FOREIGN KEY (owner_staff_id) REFERENCES staff(id) ON DELETE CASCADE',
       );
     }
+    // Move appointments to the date-based daily serial queue.
     const [appointmentColumns] = await conn.query(
       "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'appointments'",
       [database],
@@ -110,6 +114,7 @@ async function initDatabase(cfg) {
     if (!appointmentIndexNames.has('uq_appointment_daily_serial')) {
       await conn.query('ALTER TABLE appointments ADD UNIQUE KEY uq_appointment_daily_serial (staff_id, appointment_date, serial_number)');
     }
+    // Convert old doctor schedules to the chamber-specific schedule tables.
     await conn.query(`
       INSERT INTO chambers (staff_id, name, address, is_primary, active)
       SELECT s.id, 'Main chamber', COALESCE(NULLIF(TRIM(s.practice_address), ''), 'Address not provided'), 1, s.active
@@ -139,6 +144,7 @@ async function initDatabase(cfg) {
       `);
     }
     await conn.query('DELETE FROM staff_hours');
+    // Add the application review and doctor profile fields introduced in later releases.
     const [doctorAccountColumns] = await conn.query(
       "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'doctor_accounts'",
       [database],
@@ -180,6 +186,7 @@ async function initDatabase(cfg) {
     for (const [name, definition] of Object.entries(profileColumns)) {
       if (!existing.has(name)) await conn.query(`ALTER TABLE staff ADD COLUMN ${name} ${definition}`);
     }
+    // Keep a fixed platform fee snapshot on each appointment for reporting.
     const appointmentFields = new Set(appointmentColumns.map((column) => column.COLUMN_NAME));
     if (!appointmentFields.has('platform_fee')) {
       await conn.query('ALTER TABLE appointments ADD COLUMN platform_fee DECIMAL(10,2) NOT NULL DEFAULT 0 AFTER price');
